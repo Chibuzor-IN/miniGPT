@@ -1,0 +1,170 @@
+import time
+
+import torch
+import torch.nn as nn
+from torch.nn import functional as F
+
+import dataset as ds
+
+from typing import cast
+
+torch.manual_seed(1337)
+
+
+class Head(nn.Module):
+    def __init__(self, head_size: int, n_embed: int):
+        super().__init__()
+
+        self.query = nn.Linear(n_embed, head_size, bias=False)
+        self.key = nn.Linear(n_embed, head_size, bias=False)
+        self.value = nn.Linear(n_embed, head_size, bias=False)
+
+        self.register_buffer('tril', torch.tril(torch.ones(ds.context_length, ds.context_length)))
+
+        self.dropout = nn.Dropout(ds.dropout)
+
+    def forward(self, x: torch.Tensor):
+        B, T, C = x.shape
+
+        keys: torch.Tensor = self.key(x) # (B, T, C)
+        queries: torch.Tensor = self.query(x) # (B, T, C)
+
+        scores = queries @ keys.transpose(-2, -1) # (B, T, C) @ (B, C, T) -> (B, T, T)
+        scaled_scores: torch.Tensor = scores * (C**-0.5)
+
+        
+        masked_scores = scaled_scores.masked_fill(self.tril[:T, :T] == 0, float('-inf'))
+        softmaxed_scores: torch.Tensor = self.dropout(F.softmax(masked_scores, dim=-1))
+
+        raw_value: torch.Tensor = self.value(x) # (B, T, C)
+        scored_value: torch.Tensor = softmaxed_scores @ raw_value # (B, T, T) @ (B, T, C) -> (B, T, C)
+
+        return scored_value
+
+
+class MultiHeadAttention(nn.Module):
+    def __init__(self, num_heads: int, head_size: int, n_embed: int):
+        super().__init__()
+        self.heads = nn.ModuleList([Head(head_size, n_embed) for _ in range(num_heads)])
+        self.proj = nn.Linear(n_embed, n_embed)
+        self.dropout = nn.Dropout(ds.dropout)
+
+    def forward(self, x):
+        out = torch.cat([h(x) for h in self.heads], dim=-1)
+        out = self.proj(out)
+        return self.dropout(out)
+    
+class FeedForward(nn.Module):
+    def __init__(self, n_embed: int):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(n_embed, 4 * n_embed),
+            nn.ReLU(),
+            nn.Linear(4 * n_embed, n_embed),
+            nn.Dropout(ds.dropout)
+        )
+    
+    def forward(self, x):
+        return self.net(x)
+    
+class Block(nn.Module):
+    def __init__(self, n_embed, n_head):
+        super().__init__()
+        head_size = n_embed // n_head
+        self.sa = MultiHeadAttention(n_head, head_size, n_embed)
+        self.ffwd = FeedForward(n_embed)
+        self.ln1 = nn.LayerNorm(n_embed)
+        self.ln2 = nn.LayerNorm(n_embed)
+
+    def forward(self, x):
+        x = x + self.sa(self.ln1(x))
+        x = x + self.ffwd(self.ln2(x))
+
+        return x
+
+class MiniGPT(nn.Module):
+    def __init__(self, vocab_size: int, n_embed: int, context_length: int, n_layers: int):
+        super().__init__()
+        self.token_embedding_table = nn.Embedding(vocab_size, n_embed)
+        self.position_embedding_table = nn.Embedding(context_length, n_embed)
+        self.blocks = nn.Sequential(*[Block(n_embed, ds.n_heads) for _ in range(n_layers)])
+        
+        self.ln_f = nn.LayerNorm(n_embed)
+        self.lm_head = nn.Linear(n_embed, vocab_size)
+
+    def forward(self, idx: torch.Tensor, targets: torch.Tensor=None):
+        B, T = idx.shape
+
+        tok_emb = cast(torch.Tensor, self.token_embedding_table(idx))
+        pos_emb = cast(torch.Tensor, self.position_embedding_table(torch.arange(T)))
+
+        x = tok_emb + pos_emb
+        x = self.blocks(x)
+        x = self.ln_f(x)
+        logits = self.lm_head(x)
+
+        loss = None
+        if targets is not None:
+            batch_size, context_length, embedding_dim = logits.shape
+            logits = logits.view(batch_size*context_length, embedding_dim)
+            targets = targets.view(batch_size*context_length)
+            loss = F.cross_entropy(logits, targets)
+
+        return logits, loss
+    
+    def generate(self, idx, max_new_tokens, temperature=0):
+        # idx is a (batch_size, context_length). matrix with each value being the index in the vocab set
+        for _ in range(max_new_tokens):
+            idx_cond = idx[:, -ds.context_length:]
+            logits, loss = self(idx_cond)
+
+            logits = logits[:, -1, :]
+            if temperature == 0:
+                idx_next = torch.argmax(logits, dim=-1).unsqueeze(0)
+            else:
+                probs = F.softmax(logits/temperature, dim=-1)
+                idx_next = torch.multinomial(probs, num_samples=1)
+            idx = torch.cat((idx, idx_next), dim=1)
+
+        return idx 
+    
+    def prompt(self, prompt_str: str, max_new_tokens=500, temperature=0):
+        assert len(prompt_str) <= ds.context_length
+        encoded_prompt = ds.load_data_tensor(prompt_str, ds.char_to_token_map) # (T, 1)
+        idx = encoded_prompt.unsqueeze(0) # (1, T, 1)
+
+        result_batches = self.generate(idx, max_new_tokens, temperature)
+        result = result_batches[0]
+        return ds.decode(result.tolist(), ds.token_to_char_map)
+    
+    def load(self):
+        self.load_state_dict(torch.load('model.pt'))
+    
+model = MiniGPT(ds.vocab_size, ds.n_embed, ds.context_length, ds.n_layers)
+model.load()
+
+@torch.no_grad()
+def estimate_loss():
+    out = {}
+    model.eval()
+    for split in ['train', 'val']:
+        losses = torch.zeros(ds.eval_iters)
+        for k in range(ds.eval_iters):
+            X, Y = ds.get_batch(split)
+            logits, loss = model(X, Y)
+            losses[k] = loss.item()
+        out[split] = losses.mean()
+    model.train()
+    return out
+
+optimizer = torch.optim.AdamW(model.parameters(), lr=ds.learning_rate)
+def train():
+    for _ in range(ds.max_iters):
+        xb, yb = ds.get_batch('train')
+
+        logits, loss = model(xb, yb)
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        optimizer.step()
+    
+    print(loss.item())
