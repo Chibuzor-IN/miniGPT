@@ -10,6 +10,8 @@ from typing import cast
 
 torch.manual_seed(1337)
 
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+
 
 class Head(nn.Module):
     def __init__(self, head_size: int, n_embed: int):
@@ -96,7 +98,10 @@ class MiniGPT(nn.Module):
         B, T = idx.shape
 
         tok_emb = cast(torch.Tensor, self.token_embedding_table(idx))
-        pos_emb = cast(torch.Tensor, self.position_embedding_table(torch.arange(T)))
+        pos_emb = cast(
+            torch.Tensor,
+            self.position_embedding_table(torch.arange(T, device=idx.device))
+        )
 
         x = tok_emb + pos_emb
         x = self.blocks(x)
@@ -131,17 +136,18 @@ class MiniGPT(nn.Module):
     def prompt(self, prompt_str: str, max_new_tokens=500, temperature=0):
         assert len(prompt_str) <= ds.context_length
         encoded_prompt = ds.load_data_tensor(prompt_str, ds.char_to_token_map) # (T, 1)
-        idx = encoded_prompt.unsqueeze(0) # (1, T, 1)
+        idx = encoded_prompt.unsqueeze(0).to(device) # (1, T, 1)
 
         result_batches = self.generate(idx, max_new_tokens, temperature)
         result = result_batches[0]
         return ds.decode(result.tolist(), ds.token_to_char_map)
     
     def load(self):
-        self.load_state_dict(torch.load('model.pt'))
+        self.load_state_dict(torch.load('model.pt', map_location=device))
     
 model = MiniGPT(ds.vocab_size, ds.n_embed, ds.context_length, ds.n_layers)
 model.load()
+model = model.to(device)
 
 @torch.no_grad()
 def estimate_loss():
@@ -151,6 +157,7 @@ def estimate_loss():
         losses = torch.zeros(ds.eval_iters)
         for k in range(ds.eval_iters):
             X, Y = ds.get_batch(split)
+            X, Y = X.to(device), Y.to(device)
             logits, loss = model(X, Y)
             losses[k] = loss.item()
         out[split] = losses.mean()
@@ -161,6 +168,7 @@ optimizer = torch.optim.AdamW(model.parameters(), lr=ds.learning_rate)
 def train():
     for _ in range(ds.max_iters):
         xb, yb = ds.get_batch('train')
+        xb, yb = xb.to(device), yb.to(device)
 
         logits, loss = model(xb, yb)
         optimizer.zero_grad(set_to_none=True)
