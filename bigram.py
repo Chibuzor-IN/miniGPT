@@ -12,9 +12,27 @@ torch.manual_seed(1337)
 
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
+class KVCache:
+    def __init__(self):
+        self.k = None
+        self.v = None
+        self.prefilled = False
+
+    def update(self, key, value):
+        if self.prefilled:
+            self.k = torch.cat([self.k, key], dim=1)
+            self.v = torch.cat([self.v, value], dim=1)
+        else:
+            self.k = key
+            self.v = value
+            self.prefilled = True
+
+    def get_cache(self):
+        return { 'k': self.k, 'v': self.v }
+    
 
 class Head(nn.Module):
-    def __init__(self, head_size: int, n_embed: int):
+    def __init__(self, head_size: int, n_embed: int, use_cache=True):
         super().__init__()
 
         self.query = nn.Linear(n_embed, head_size, bias=False)
@@ -24,6 +42,9 @@ class Head(nn.Module):
         self.register_buffer('tril', torch.tril(torch.ones(ds.context_length, ds.context_length)))
 
         self.dropout = nn.Dropout(ds.dropout)
+
+        if use_cache:
+            self.kv_cache = KVCache()
 
     def forward(self, x: torch.Tensor):
         B, T, C = x.shape
