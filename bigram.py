@@ -14,6 +14,9 @@ device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
 class KVCache:
     def __init__(self):
+        self.reset()
+
+    def reset(self):
         self.k = None
         self.v = None
         self.prefilled = False
@@ -28,11 +31,11 @@ class KVCache:
             self.prefilled = True
 
     def get_cache(self):
-        return { 'k': self.k, 'v': self.v }
+        return {'k': self.k, 'v': self.v}
     
 
 class Head(nn.Module):
-    def __init__(self, head_size: int, n_embed: int, use_cache=True):
+    def __init__(self, head_size: int, n_embed: int, use_cache=ds.use_kv_cache):
         super().__init__()
 
         self.query = nn.Linear(n_embed, head_size, bias=False)
@@ -42,28 +45,57 @@ class Head(nn.Module):
         self.register_buffer('tril', torch.tril(torch.ones(ds.context_length, ds.context_length)))
 
         self.dropout = nn.Dropout(ds.dropout)
-
-        if use_cache:
-            self.kv_cache = KVCache()
+        self.kv_cache = KVCache() if use_cache else None
+    
+    def reset_cache(self):
+        self.kv_cache.reset()
 
     def forward(self, x: torch.Tensor):
         B, T, C = x.shape
 
-        keys: torch.Tensor = self.key(x) # (B, T, C)
-        queries: torch.Tensor = self.query(x) # (B, T, C)
+        keys: torch.Tensor
+        scored_value: torch.Tensor
 
-        scores = queries @ keys.transpose(-2, -1) # (B, T, C) @ (B, C, T) -> (B, T, T)
-        scaled_scores: torch.Tensor = scores * (C**-0.5)
+        has_cache = bool(self.kv_cache)
+        is_prefilled = self.kv_cache.prefilled if has_cache else False
+        if is_prefilled:
+            new_x = x[:, -1:, :] # Take the last token in the context window as we've KV cached the previous ones
+            new_key: torch.Tensor = self.key(new_x) # (B, 1, C)
+            new_query: torch.Tensor = self.query(new_x) # (B, 1, C)
 
-        
-        masked_scores = scaled_scores.masked_fill(self.tril[:T, :T] == 0, float('-inf'))
-        softmaxed_scores: torch.Tensor = self.dropout(F.softmax(masked_scores, dim=-1))
+            cached_keys = self.kv_cache.k
+            cached_values = self.kv_cache.v
 
-        raw_value: torch.Tensor = self.value(x) # (B, T, C)
-        scored_value: torch.Tensor = softmaxed_scores @ raw_value # (B, T, T) @ (B, T, C) -> (B, T, C)
+            keys = torch.cat([cached_keys, new_key], dim=1)
+            scores = new_query @ keys.transpose(-2, -1) # (B, 1, C) @ (B, C, T) -> (B, 1, T)
+            scaled_scores: torch.Tensor = scores * (C**-0.5)
+            softmaxed_scores: torch.Tensor = self.dropout(F.softmax(scaled_scores, dim=-1))
+
+            raw_value: torch.Tensor = self.value(new_x) # (B, 1, C)
+            all_raw_values = torch.cat([cached_values, raw_value], dim=1) # (B, T, C)
+
+            scored_value: torch.Tensor = softmaxed_scores @ all_raw_values # (B, 1, T) @ (B, T, C) -> (B, 1, C)
+
+            self.kv_cache.update(new_key, raw_value)
+
+        else:
+            keys: torch.Tensor = self.key(x) # (B, T, C)
+            queries: torch.Tensor = self.query(x) # (B, T, C)
+
+            scores = queries @ keys.transpose(-2, -1) # (B, T, C) @ (B, C, T) -> (B, T, T)
+            scaled_scores: torch.Tensor = scores * (C**-0.5)
+
+            
+            masked_scores = scaled_scores.masked_fill(self.tril[:T, :T] == 0, float('-inf'))
+            softmaxed_scores: torch.Tensor = self.dropout(F.softmax(masked_scores, dim=-1))
+
+            raw_value: torch.Tensor = self.value(x) # (B, T, C)
+            scored_value: torch.Tensor = softmaxed_scores @ raw_value # (B, T, T) @ (B, T, C) -> (B, T, C)
+
+            if has_cache:
+                self.kv_cache.update(keys, raw_value)
 
         return scored_value
-
 
 class MultiHeadAttention(nn.Module):
     def __init__(self, num_heads: int, head_size: int, n_embed: int):
@@ -71,6 +103,10 @@ class MultiHeadAttention(nn.Module):
         self.heads = nn.ModuleList([Head(head_size, n_embed) for _ in range(num_heads)])
         self.proj = nn.Linear(n_embed, n_embed)
         self.dropout = nn.Dropout(ds.dropout)
+
+    def reset_cache(self):
+        for head in self.heads:
+            head.reset_cache()
 
     def forward(self, x):
         out = torch.cat([h(x) for h in self.heads], dim=-1)
@@ -98,6 +134,9 @@ class Block(nn.Module):
         self.ffwd = FeedForward(n_embed)
         self.ln1 = nn.LayerNorm(n_embed)
         self.ln2 = nn.LayerNorm(n_embed)
+    
+    def reset_cache(self):
+        self.sa.reset_cache()
 
     def forward(self, x):
         x = x + self.sa(self.ln1(x))
@@ -114,6 +153,10 @@ class MiniGPT(nn.Module):
         
         self.ln_f = nn.LayerNorm(n_embed)
         self.lm_head = nn.Linear(n_embed, vocab_size)
+    
+    def reset_cache(self):
+        for block in self.blocks:
+            block.reset_cache()
 
     def forward(self, idx: torch.Tensor, targets: torch.Tensor=None):
         B, T = idx.shape
@@ -139,9 +182,16 @@ class MiniGPT(nn.Module):
         return logits, loss
     
     def generate(self, idx, max_new_tokens, temperature=0):
+        self.reset_cache()
         # idx is a (batch_size, context_length). matrix with each value being the index in the vocab set
-        for _ in range(max_new_tokens):
-            idx_cond = idx[:, -ds.context_length:]
+        for i in range(max_new_tokens):
+            # On the prefill pass we send in all the tokens up to context length
+            # But on the decode pass, we only send in the last token
+            is_prefill_pass = i == 0
+            if is_prefill_pass:
+                idx_cond = idx[:, -ds.context_length:]
+            else:
+                idx_cond = idx[:, -1:]
             logits, loss = self(idx_cond)
 
             logits = logits[:, -1, :]
