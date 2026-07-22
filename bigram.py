@@ -69,6 +69,8 @@ class Head(nn.Module):
         keys: torch.Tensor
         scored_value: torch.Tensor
 
+        head_size = self.key.out_features
+
         cache_enabled = self.cache_enabled
         is_prefilled = self.kv_cache.prefilled if cache_enabled else False
         if is_prefilled:
@@ -81,7 +83,7 @@ class Head(nn.Module):
 
             keys = torch.cat([cached_keys, new_key], dim=1)
             scores = new_query @ keys.transpose(-2, -1) # (B, 1, C) @ (B, C, T) -> (B, 1, T)
-            scaled_scores: torch.Tensor = scores * (C**-0.5)
+            scaled_scores: torch.Tensor = scores * (head_size**-0.5)
             softmaxed_scores: torch.Tensor = self.dropout(F.softmax(scaled_scores, dim=-1))
 
             raw_value: torch.Tensor = self.value(new_x) # (B, 1, C)
@@ -96,7 +98,7 @@ class Head(nn.Module):
             queries: torch.Tensor = self.query(x) # (B, T, C)
 
             scores = queries @ keys.transpose(-2, -1) # (B, T, C) @ (B, C, T) -> (B, T, T)
-            scaled_scores: torch.Tensor = scores * (C**-0.5)
+            scaled_scores: torch.Tensor = scores * (head_size**-0.5)
 
             
             masked_scores = scaled_scores.masked_fill(self.tril[:T, :T] == 0, float('-inf'))
@@ -211,6 +213,8 @@ class MiniGPT(nn.Module):
     def generate(self, idx: torch.Tensor, max_new_tokens, temperature=0):
         self.set_cache_enabled(True)
         self.reset_cache()
+        was_training = self.training
+        self.eval()
         try:
             prompt_len = idx.size(1)
             # idx is a (batch_size, context_length). matrix with each value being the index in the vocab set
@@ -227,7 +231,7 @@ class MiniGPT(nn.Module):
                     position_info = torch.tensor([current_token_index],
                                                   dtype=torch.long,
                                                   device=idx.device)
-                # idx_cond = idx[:, -ds.context_length:]
+
                 logits, loss = self(idx_cond, position_info=position_info)
 
                 logits = logits[:, -1, :]
@@ -239,6 +243,7 @@ class MiniGPT(nn.Module):
                 idx = torch.cat((idx, idx_next), dim=1)
         finally:
             self.reset_cache()
+            self.train(was_training)
 
         return idx 
     
