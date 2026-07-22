@@ -25,7 +25,17 @@ class KVCache:
         if self.prefilled:
             self.k = torch.cat([self.k, key], dim=1)
             self.v = torch.cat([self.v, value], dim=1)
+            if self.k.size(1) >= ds.context_length:
+                self.prefilled = False
+                self.k = None
+                self.v = None
         else:
+            is_context_window_full = self.k.size(1) >= ds.context_length
+            if is_context_window_full:
+                self.k = None
+                self.v = None
+                self.prefilled = False
+                return
             self.k = key
             self.v = value
             self.prefilled = True
@@ -172,14 +182,16 @@ class MiniGPT(nn.Module):
         for block in self.blocks:
             block.set_cache_enabled(enabled)
 
-    def forward(self, idx: torch.Tensor, targets: torch.Tensor=None):
+    def forward(self, idx: torch.Tensor, targets: torch.Tensor=None, position_info: torch.Tensor=None):
         B, T = idx.shape
 
         tok_emb = cast(torch.Tensor, self.token_embedding_table(idx))
-        pos_emb = cast(
-            torch.Tensor,
-            self.position_embedding_table(torch.arange(T, device=idx.device))
-        )
+
+        # input_position_info is a tensor containing the indexes for every token in the context window
+        # We have the option to pass it explicitly because we want to be able to pass in only one token
+        # without including the full context
+        input_position_info = position_info if position_info else torch.arange(T, device=idx.device)
+        pos_emb = cast(torch.Tensor, self.position_embedding_table(input_position_info))
 
         x = tok_emb + pos_emb
         x = self.blocks(x)
@@ -196,25 +208,29 @@ class MiniGPT(nn.Module):
         return logits, loss
     
     @torch.no_grad()
-    def generate(self, idx, max_new_tokens, temperature=0):
+    def generate(self, idx: torch.Tensor, max_new_tokens, temperature=0):
         self.set_cache_enabled(True)
         self.reset_cache()
         try:
+            prompt_len = idx.size(1)
             # idx is a (batch_size, context_length). matrix with each value being the index in the vocab set
             for i in range(max_new_tokens):
+                current_token_index = prompt_len + i
                 # On the prefill pass we send in all the tokens up to context length
                 # But on the decode pass, we only send in the last token
                 is_prefill_pass = i == 0
+                position_info = None
                 if is_prefill_pass:
                     idx_cond = idx[:, -ds.context_length:]
                 else:
                     idx_cond = idx[:, -1:]
-                idx_cond = idx[:, -ds.context_length:]
-                logits, loss = self(idx_cond)
+                    position_info = torch.tensor([current_token_index], dtype=torch.long)
+                # idx_cond = idx[:, -ds.context_length:]
+                logits, loss = self(idx_cond, position_info=position_info)
 
                 logits = logits[:, -1, :]
                 if temperature == 0:
-                    idx_next = torch.argmax(logits, dim=-1).unsqueeze(0)
+                    idx_next = torch.argmax(logits, dim=-1).unsqueeze(-1)
                 else:
                     probs = F.softmax(logits/temperature, dim=-1)
                     idx_next = torch.multinomial(probs, num_samples=1)
