@@ -259,8 +259,10 @@ class MiniGPT(nn.Module):
     def load(self):
         self.load_state_dict(torch.load('model.pt', map_location=device))
     
+    def save(self):
+        torch.save(model.state_dict(), "model.pt")
+
 model = MiniGPT(ds.vocab_size, ds.n_embed, ds.context_length, ds.n_layers)
-model.load()
 model = model.to(device)
 
 @torch.no_grad()
@@ -282,7 +284,7 @@ def estimate_loss():
 optimizer = torch.optim.AdamW(model.parameters(), lr=ds.learning_rate)
 def train():
     model.set_cache_enabled(False)
-    for _ in range(ds.max_iters):
+    for i in range(ds.max_iters):
         xb, yb = ds.get_batch('train')
         xb, yb = xb.to(device), yb.to(device)
 
@@ -290,5 +292,8 @@ def train():
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         optimizer.step()
+
+        if i % ds.eval_interval == 0:
+            print(f"Step: {i+1};Loss: {loss}")
     
-    print(loss.item())
+    print("Final Loss: ", loss.item())
