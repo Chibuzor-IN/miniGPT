@@ -210,8 +210,8 @@ class MiniGPT(nn.Module):
         return logits, loss
     
     @torch.no_grad()
-    def generate(self, idx: torch.Tensor, max_new_tokens, temperature=0):
-        self.set_cache_enabled(True)
+    def generate(self, idx: torch.Tensor, max_new_tokens, temperature=0, disable_cache=False):
+        self.set_cache_enabled(not disable_cache)
         self.reset_cache()
         was_training = self.training
         self.eval()
@@ -224,7 +224,7 @@ class MiniGPT(nn.Module):
                 # But on the decode pass, we only send in the last token
                 is_prefill_pass = i == 0 or idx.size(1) > ds.context_length
                 position_info = None
-                if is_prefill_pass:
+                if is_prefill_pass or disable_cache:
                     idx_cond = idx[:, -ds.context_length:]
                 else:
                     idx_cond = idx[:, -1:]
@@ -247,12 +247,12 @@ class MiniGPT(nn.Module):
 
         return idx 
     
-    def prompt(self, prompt_str: str, max_new_tokens=500, temperature=0):
+    def prompt(self, prompt_str: str, max_new_tokens=500, temperature=0, disable_cache=False):
         assert len(prompt_str) <= ds.context_length
         encoded_prompt = ds.load_data_tensor(prompt_str, ds.char_to_token_map) # (T, 1)
         idx = encoded_prompt.unsqueeze(0).to(device) # (1, T, 1)
 
-        result_batches = self.generate(idx, max_new_tokens, temperature)
+        result_batches = self.generate(idx, max_new_tokens, temperature, disable_cache=disable_cache)
         result = result_batches[0]
         return ds.decode(result.tolist(), ds.token_to_char_map)
     
@@ -297,3 +297,24 @@ def train():
             print(f"Step: {i+1};Loss: {loss}")
     
     print("Final Loss: ", loss.item())
+
+
+def time_cache_gains():
+    model.load()
+    prompts = ("KING:", "love", "To be", "Romeo!", "night?")
+
+    no_cache_now = time.perf_counter_ns()
+    for prompt in prompts:
+        model.prompt(prompt, disable_cache=True)
+    no_cache_end = time.perf_counter_ns()
+
+    no_cache_avg = (no_cache_end - no_cache_now) / len(prompts) / 1_000_000_000
+    print(f"Avg no cache bench in {no_cache_avg:.3f} seconds")
+
+    cache_now = time.perf_counter_ns()
+    for prompt in prompts:
+        model.prompt(prompt)
+    cache_end = time.perf_counter_ns()
+
+    cache_avg = (cache_end - cache_now) / len(prompts) / 1_000_000_000
+    print(f"Avg cache bench in {cache_avg:.3f} seconds")
