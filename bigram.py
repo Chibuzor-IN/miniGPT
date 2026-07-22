@@ -30,7 +30,7 @@ class KVCache:
                 self.k = None
                 self.v = None
         else:
-            is_context_window_full = self.k.size(1) >= ds.context_length
+            is_context_window_full = key.size(1) >= ds.context_length
             if is_context_window_full:
                 self.k = None
                 self.v = None
@@ -190,7 +190,7 @@ class MiniGPT(nn.Module):
         # input_position_info is a tensor containing the indexes for every token in the context window
         # We have the option to pass it explicitly because we want to be able to pass in only one token
         # without including the full context
-        input_position_info = position_info if position_info else torch.arange(T, device=idx.device)
+        input_position_info = position_info if position_info is not None else torch.arange(T, device=idx.device)
         pos_emb = cast(torch.Tensor, self.position_embedding_table(input_position_info))
 
         x = tok_emb + pos_emb
@@ -215,16 +215,18 @@ class MiniGPT(nn.Module):
             prompt_len = idx.size(1)
             # idx is a (batch_size, context_length). matrix with each value being the index in the vocab set
             for i in range(max_new_tokens):
-                current_token_index = prompt_len + i
+                current_token_index = min(prompt_len + i - 1, ds.context_length - 1)
                 # On the prefill pass we send in all the tokens up to context length
                 # But on the decode pass, we only send in the last token
-                is_prefill_pass = i == 0
+                is_prefill_pass = i == 0 or idx.size(1) > ds.context_length
                 position_info = None
                 if is_prefill_pass:
                     idx_cond = idx[:, -ds.context_length:]
                 else:
                     idx_cond = idx[:, -1:]
-                    position_info = torch.tensor([current_token_index], dtype=torch.long)
+                    position_info = torch.tensor([current_token_index],
+                                                  dtype=torch.long,
+                                                  device=idx.device)
                 # idx_cond = idx[:, -ds.context_length:]
                 logits, loss = self(idx_cond, position_info=position_info)
 
