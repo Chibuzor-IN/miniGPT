@@ -301,11 +301,18 @@ def train():
 
 def time_cache_gains():
     model.load()
-    prompts = ("KING:", "love", "To be", "Romeo!", "night?")
+    prompts = (
+        "Before we proceed any further, hear me speak.",
+        "You are all resolved rather to die than to famish?",
+        "First, you know Caius Marcius is chief enemy to the people.",
+        "Let us kill him, and we'll have corn at our own price.",
+        "No more talking on't; let it be done: away, away!",
+    )
+    max_new_tokens = ds.context_length - max(map(len, prompts))
 
     no_cache_now = time.perf_counter_ns()
     for prompt in prompts:
-        model.prompt(prompt, disable_cache=True)
+        model.prompt(prompt, max_new_tokens=max_new_tokens, disable_cache=True)
     no_cache_end = time.perf_counter_ns()
 
     no_cache_avg = (no_cache_end - no_cache_now) / len(prompts) / 1_000_000_000
@@ -313,7 +320,7 @@ def time_cache_gains():
 
     cache_now = time.perf_counter_ns()
     for prompt in prompts:
-        model.prompt(prompt)
+        model.prompt(prompt, max_new_tokens=max_new_tokens)
     cache_end = time.perf_counter_ns()
 
     cache_avg = (cache_end - cache_now) / len(prompts) / 1_000_000_000
