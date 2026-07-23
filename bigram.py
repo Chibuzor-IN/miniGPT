@@ -210,36 +210,53 @@ class MiniGPT(nn.Module):
         return logits, loss
     
     @torch.no_grad()
+    def _prefill(self, input_tokens: torch.Tensor, temperature: float):
+        idx_cond = input_tokens[:, -ds.context_length:]
+        logits, _ = self(idx_cond)
+
+        idx_next = self.sample_from_logits(logits, temperature)
+        return idx_next
+    
+    @torch.no_grad()
+    def _decode(self, last_token: torch.Tensor, current_token_index: int, temperature: float):
+        position_info = torch.tensor([current_token_index],
+                                      dtype=torch.long,
+                                      device=last_token.device)
+        logits, _ = self(last_token, position_info=position_info)
+        idx_next = self.sample_from_logits(logits, temperature)
+
+        return idx_next
+    
+    @torch.no_grad()
+    def sample_from_logits(self, logits: torch.Tensor, temperature: float):
+        logits = logits[:, -1, :]
+        if temperature == 0:
+            idx_next = torch.argmax(logits, dim=-1).unsqueeze(-1)
+        else:
+            probs = F.softmax(logits/temperature, dim=-1)
+            idx_next = torch.multinomial(probs, num_samples=1)
+        
+        return idx_next # scalar idx in vocab 
+    
+    @torch.no_grad()
     def generate(self, idx: torch.Tensor, max_new_tokens, temperature=0, disable_cache=False):
+        # idx is a (batch_size, context_length). matrix with each value being the index in the vocab set
         self.set_cache_enabled(not disable_cache)
         self.reset_cache()
         was_training = self.training
         self.eval()
         try:
-            prompt_len = idx.size(1)
-            # idx is a (batch_size, context_length). matrix with each value being the index in the vocab set
-            for i in range(max_new_tokens):
-                current_token_index = min(prompt_len + i - 1, ds.context_length - 1)
-                # On the prefill pass we send in all the tokens up to context length
-                # But on the decode pass, we only send in the last token
-                is_prefill_pass = i == 0 or idx.size(1) > ds.context_length
-                position_info = None
-                if is_prefill_pass or disable_cache:
-                    idx_cond = idx[:, -ds.context_length:]
+            idx_next = self._prefill(idx, temperature)
+            idx = torch.cat([idx, idx_next], dim=1)
+            for i in range(max_new_tokens - 1):
+                use_full_context = idx.size(1) > ds.context_length or disable_cache
+                current_token_index = min(idx.size(1) - 1, ds.context_length - 1)
+                if use_full_context:
+                    idx_next = self._prefill(idx, temperature)
                 else:
-                    idx_cond = idx[:, -1:]
-                    position_info = torch.tensor([current_token_index],
-                                                  dtype=torch.long,
-                                                  device=idx.device)
+                    last_token = idx[:, -1:]
+                    idx_next = self._decode(last_token, current_token_index, temperature)
 
-                logits, loss = self(idx_cond, position_info=position_info)
-
-                logits = logits[:, -1, :]
-                if temperature == 0:
-                    idx_next = torch.argmax(logits, dim=-1).unsqueeze(-1)
-                else:
-                    probs = F.softmax(logits/temperature, dim=-1)
-                    idx_next = torch.multinomial(probs, num_samples=1)
                 idx = torch.cat((idx, idx_next), dim=1)
         finally:
             self.reset_cache()
