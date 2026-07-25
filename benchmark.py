@@ -2,10 +2,40 @@ import torch
 import dataset as ds
 
 from torch.utils import benchmark
+from bigram import MiniGPT
 
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
-def get_model_benchmarks(model):
+def benchmark_op(fn):
+    start_event = torch.cuda.Event(enable_timing=True)
+    end_event = torch.cuda.Event(enable_timing=True)
+
+    start_event.record()
+    res = fn()
+    end_event.record()
+
+    end_event.synchronize()
+    elapsed_ms = start_event.elapsed_time(end_event)
+    return elapsed_ms, res
+
+def get_decode_benchmarks(model: MiniGPT, prompt_str: str):
+    model.set_cache_enabled(True)
+    model.reset_cache()
+    encoded_prompt = ds.load_data_tensor(prompt_str, ds.char_to_token_map) # (T, 1)
+    idx = encoded_prompt.unsqueeze(0).to(device) # (1, T, 1)
+    idx_next = model._prefill(idx, temperature=0)
+    prompt_len = idx.size(1)
+
+    runs = 20
+    for i in range(runs):
+        idx = torch.cat([idx, idx_next], dim=1)
+        last_token = idx[:, -1]
+        current_token_index = prompt_len + i
+        fn = lambda: model._decode(last_token, current_token_index, temperature=0)
+        time_ms, idx_next = benchmark_op(fn)
+
+
+def get_model_benchmarks(model: MiniGPT):
     # Given a model we want to benchmark
     # cached and uncached prefill and decode
     results = []
