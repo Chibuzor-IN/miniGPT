@@ -45,7 +45,7 @@ def inference_measurement(prompt_label: str, metric: str, elapsed_ms: float):
     )
 
 def get_decode_benchmarks(model: MiniGPT, prompt_str: str, prompt_label: str):
-    runs = 20
+    runs = 200
     if len(prompt_str) + runs > ds.context_length:
         raise ValueError('prompt and decode runs exceed the model context length')
 
