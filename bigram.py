@@ -264,7 +264,7 @@ class MiniGPT(nn.Module):
 
         return idx 
     
-    def prompt(self, prompt_str: str, max_new_tokens=500, temperature=0, disable_cache=False):
+    def prompt(self, prompt_str: str, max_new_tokens=900, temperature=0, disable_cache=False):
         assert len(prompt_str) <= ds.context_length
         encoded_prompt = ds.load_data_tensor(prompt_str, ds.char_to_token_map) # (T, 1)
         idx = encoded_prompt.unsqueeze(0).to(device) # (1, T, 1)

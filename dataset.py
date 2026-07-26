@@ -50,8 +50,8 @@ def load_test_val_split(text: str, char_to_token_map: Dict[str, int]):
 
     return (train, val)
 
-context_length = 256
-batch_size = 64
+context_length = 1024
+batch_size = 8
 
 torch.manual_seed(1337)
 def sample_batch(tensor):
@@ -66,14 +66,14 @@ def get_batch(split):
     return sample_batch(data)
 
 
-dataset = load_dataset('shakespeare.txt')
+dataset = load_dataset('tinystories_20mb.txt')
 text = dataset['text']
 char_to_token_map = dataset['char_to_token_map']
 token_to_char_map = dataset['token_to_char_map']
 train, val = load_test_val_split(text, char_to_token_map)
 xb, yb = sample_batch(train)
 vocab_size = len(dataset['vocab'])
-max_iters = 5000
+max_iters = 10000
 eval_interval = 500
 learning_rate = 3e-4
 eval_iters = 200
