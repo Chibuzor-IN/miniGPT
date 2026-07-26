@@ -64,53 +64,59 @@ class Head(nn.Module):
         self.kv_cache.reset()
 
     def forward(self, x: torch.Tensor):
-        B, T, C = x.shape
+        with torch.profiler.record_function("head_forward"):
+            B, T, C = x.shape
 
-        keys: torch.Tensor
-        scored_value: torch.Tensor
+            keys: torch.Tensor
+            scored_value: torch.Tensor
 
-        head_size = self.key.out_features
+            head_size = self.key.out_features
 
-        cache_enabled = self.cache_enabled
-        is_prefilled = self.kv_cache.prefilled if cache_enabled else False
-        if is_prefilled:
-            new_x = x[:, -1:, :] # Take the last token in the context window as we've KV cached the previous ones
-            new_key: torch.Tensor = self.key(new_x) # (B, 1, C)
-            new_query: torch.Tensor = self.query(new_x) # (B, 1, C)
+            cache_enabled = self.cache_enabled
+            is_prefilled = self.kv_cache.prefilled if cache_enabled else False
+            if is_prefilled:
+                new_x = x[:, -1:, :] # Take the last token in the context window as we've KV cached the previous ones
+                with torch.profiler.record_function("new_qkv_projection"):
+                    new_key: torch.Tensor = self.key(new_x) # (B, 1, C)
+                    new_query: torch.Tensor = self.query(new_x) # (B, 1, C)
+                    raw_value: torch.Tensor = self.value(new_x) # (B, 1, C)
 
-            cached_keys = self.kv_cache.k
-            cached_values = self.kv_cache.v
+                with torch.profiler.record_function("kv_cache_access"):
+                    cached_keys = self.kv_cache.k
+                    cached_values = self.kv_cache.v
+                    keys = torch.cat([cached_keys, new_key], dim=1)
+                    all_raw_values = torch.cat([cached_values, raw_value], dim=1) # (B, T, C)
 
-            keys = torch.cat([cached_keys, new_key], dim=1)
-            scores = new_query @ keys.transpose(-2, -1) # (B, 1, C) @ (B, C, T) -> (B, 1, T)
-            scaled_scores: torch.Tensor = scores * (head_size**-0.5)
-            softmaxed_scores: torch.Tensor = self.dropout(F.softmax(scaled_scores, dim=-1))
+                with torch.profiler.record_function("new_qkv_projection"):
+                    scores = new_query @ keys.transpose(-2, -1) # (B, 1, C) @ (B, C, T) -> (B, 1, T)
+                    scaled_scores: torch.Tensor = scores * (head_size**-0.5)
+                    softmaxed_scores: torch.Tensor = self.dropout(F.softmax(scaled_scores, dim=-1))
 
-            raw_value: torch.Tensor = self.value(new_x) # (B, 1, C)
-            all_raw_values = torch.cat([cached_values, raw_value], dim=1) # (B, T, C)
+                    scored_value: torch.Tensor = softmaxed_scores @ all_raw_values # (B, 1, T) @ (B, T, C) -> (B, 1, C)
 
-            scored_value: torch.Tensor = softmaxed_scores @ all_raw_values # (B, 1, T) @ (B, T, C) -> (B, 1, C)
+                with torch.profiler.record_function("cache_update"):
+                    self.kv_cache.update(new_key, raw_value)
 
-            self.kv_cache.update(new_key, raw_value)
+            else:
+                with torch.profiler.record_function("qkv_projection"):
+                    keys: torch.Tensor = self.key(x) # (B, T, C)
+                    queries: torch.Tensor = self.query(x) # (B, T, C)
+                    raw_value: torch.Tensor = self.value(x) # (B, T, C)
 
-        else:
-            keys: torch.Tensor = self.key(x) # (B, T, C)
-            queries: torch.Tensor = self.query(x) # (B, T, C)
+                with torch.profiler.record_function("scoring"):
+                    scores = queries @ keys.transpose(-2, -1) # (B, T, C) @ (B, C, T) -> (B, T, T)
+                    scaled_scores: torch.Tensor = scores * (head_size**-0.5)
+                    
+                    masked_scores = scaled_scores.masked_fill(self.tril[:T, :T] == 0, float('-inf'))
+                    softmaxed_scores: torch.Tensor = self.dropout(F.softmax(masked_scores, dim=-1))
 
-            scores = queries @ keys.transpose(-2, -1) # (B, T, C) @ (B, C, T) -> (B, T, T)
-            scaled_scores: torch.Tensor = scores * (head_size**-0.5)
+                    scored_value: torch.Tensor = softmaxed_scores @ raw_value # (B, T, T) @ (B, T, C) -> (B, T, C)
 
-            
-            masked_scores = scaled_scores.masked_fill(self.tril[:T, :T] == 0, float('-inf'))
-            softmaxed_scores: torch.Tensor = self.dropout(F.softmax(masked_scores, dim=-1))
+                if cache_enabled:
+                    with torch.profiler.record_function("cache_prefill"):
+                        self.kv_cache.update(keys, raw_value)
 
-            raw_value: torch.Tensor = self.value(x) # (B, T, C)
-            scored_value: torch.Tensor = softmaxed_scores @ raw_value # (B, T, T) @ (B, T, C) -> (B, T, C)
-
-            if cache_enabled:
-                self.kv_cache.update(keys, raw_value)
-
-        return scored_value
+            return scored_value
 
 class MultiHeadAttention(nn.Module):
     def __init__(self, num_heads: int, head_size: int, n_embed: int):
@@ -128,9 +134,10 @@ class MultiHeadAttention(nn.Module):
             head.set_cache_enabled(enabled)
 
     def forward(self, x):
-        out = torch.cat([h(x) for h in self.heads], dim=-1)
-        out = self.proj(out)
-        return self.dropout(out)
+        with torch.profiler.record_function("multi_head_attn"):
+            out = torch.cat([h(x) for h in self.heads], dim=-1)
+            out = self.proj(out)
+            return self.dropout(out)
     
 class FeedForward(nn.Module):
     def __init__(self, n_embed: int):
@@ -143,11 +150,13 @@ class FeedForward(nn.Module):
         )
     
     def forward(self, x):
-        return self.net(x)
+        with torch.profiler.record_function("ffwd_forward"):
+            return self.net(x)
     
 class Block(nn.Module):
-    def __init__(self, n_embed, n_head):
+    def __init__(self, block_id: int, n_embed, n_head):
         super().__init__()
+        self.id = block_id
         head_size = n_embed // n_head
         self.sa = MultiHeadAttention(n_head, head_size, n_embed)
         self.ffwd = FeedForward(n_embed)
@@ -161,17 +170,18 @@ class Block(nn.Module):
         self.sa.set_cache_enabled(enabled)
 
     def forward(self, x):
-        x = x + self.sa(self.ln1(x))
-        x = x + self.ffwd(self.ln2(x))
+        with torch.profiler.record_function(f"block_forward_{self.id}"):
+            x = x + self.sa(self.ln1(x))
+            x = x + self.ffwd(self.ln2(x))
 
-        return x
+            return x
 
 class MiniGPT(nn.Module):
     def __init__(self, vocab_size: int, n_embed: int, context_length: int, n_layers: int):
         super().__init__()
         self.token_embedding_table = nn.Embedding(vocab_size, n_embed)
         self.position_embedding_table = nn.Embedding(context_length, n_embed)
-        self.blocks = nn.Sequential(*[Block(n_embed, ds.n_heads) for _ in range(n_layers)])
+        self.blocks = nn.Sequential(*[Block(i+1, n_embed, ds.n_heads) for i in range(n_layers)])
         
         self.ln_f = nn.LayerNorm(n_embed)
         self.lm_head = nn.Linear(n_embed, vocab_size)
@@ -185,84 +195,89 @@ class MiniGPT(nn.Module):
             block.set_cache_enabled(enabled)
 
     def forward(self, idx: torch.Tensor, targets: torch.Tensor=None, position_info: torch.Tensor=None):
-        B, T = idx.shape
+        with torch.profiler.record_function("forward"):
+            B, T = idx.shape
 
-        tok_emb = cast(torch.Tensor, self.token_embedding_table(idx))
+            tok_emb = cast(torch.Tensor, self.token_embedding_table(idx))
 
-        # input_position_info is a tensor containing the indexes for every token in the context window
-        # We have the option to pass it explicitly because we want to be able to pass in only one token
-        # without including the full context
-        input_position_info = position_info if position_info is not None else torch.arange(T, device=idx.device)
-        pos_emb = cast(torch.Tensor, self.position_embedding_table(input_position_info))
+            # input_position_info is a tensor containing the indexes for every token in the context window
+            # We have the option to pass it explicitly because we want to be able to pass in only one token
+            # without including the full context
+            input_position_info = position_info if position_info is not None else torch.arange(T, device=idx.device)
+            pos_emb = cast(torch.Tensor, self.position_embedding_table(input_position_info))
 
-        x = tok_emb + pos_emb
-        x = self.blocks(x)
-        x = self.ln_f(x)
-        logits = self.lm_head(x)
+            x = tok_emb + pos_emb
+            x = self.blocks(x)
+            x = self.ln_f(x)
+            logits = self.lm_head(x)
 
-        loss = None
-        if targets is not None:
-            batch_size, context_length, embedding_dim = logits.shape
-            logits = logits.view(batch_size*context_length, embedding_dim)
-            targets = targets.view(batch_size*context_length)
-            loss = F.cross_entropy(logits, targets)
+            loss = None
+            if targets is not None:
+                batch_size, context_length, embedding_dim = logits.shape
+                logits = logits.view(batch_size*context_length, embedding_dim)
+                targets = targets.view(batch_size*context_length)
+                loss = F.cross_entropy(logits, targets)
 
-        return logits, loss
+            return logits, loss
     
     @torch.no_grad()
     def _prefill(self, input_tokens: torch.Tensor, temperature: float):
-        idx_cond = input_tokens[:, -ds.context_length:]
-        logits, _ = self(idx_cond)
+        with torch.profiler.record_function("prefill"):
+            idx_cond = input_tokens[:, -ds.context_length:]
+            logits, _ = self(idx_cond)
 
-        idx_next = self.sample_from_logits(logits, temperature)
-        return idx_next
+            idx_next = self.sample_from_logits(logits, temperature)
+            return idx_next
     
     @torch.no_grad()
     def _decode(self, last_token: torch.Tensor, current_token_index: int, temperature: float):
-        position_info = torch.tensor([current_token_index],
-                                      dtype=torch.long,
-                                      device=last_token.device)
-        logits, _ = self(last_token, position_info=position_info)
-        idx_next = self.sample_from_logits(logits, temperature)
+        with torch.profiler.record_function("decode"):
+            position_info = torch.tensor([current_token_index],
+                                        dtype=torch.long,
+                                        device=last_token.device)
+            logits, _ = self(last_token, position_info=position_info)
+            idx_next = self.sample_from_logits(logits, temperature)
 
-        return idx_next
+            return idx_next
     
     @torch.no_grad()
     def sample_from_logits(self, logits: torch.Tensor, temperature: float):
-        logits = logits[:, -1, :]
-        if temperature == 0:
-            idx_next = torch.argmax(logits, dim=-1).unsqueeze(-1)
-        else:
-            probs = F.softmax(logits/temperature, dim=-1)
-            idx_next = torch.multinomial(probs, num_samples=1)
+        with torch.profiler.record_function("sample_from_logits"):
+            logits = logits[:, -1, :]
+            if temperature == 0:
+                idx_next = torch.argmax(logits, dim=-1).unsqueeze(-1)
+            else:
+                probs = F.softmax(logits/temperature, dim=-1)
+                idx_next = torch.multinomial(probs, num_samples=1)
         
-        return idx_next # scalar idx in vocab 
+            return idx_next # scalar idx in vocab 
     
     @torch.no_grad()
     def generate(self, idx: torch.Tensor, max_new_tokens, temperature=0, disable_cache=False):
         # idx is a (batch_size, context_length). matrix with each value being the index in the vocab set
-        self.set_cache_enabled(not disable_cache)
-        self.reset_cache()
-        was_training = self.training
-        self.eval()
-        try:
-            idx_next = self._prefill(idx, temperature)
-            idx = torch.cat([idx, idx_next], dim=1)
-            for i in range(max_new_tokens - 1):
-                use_full_context = idx.size(1) > ds.context_length or disable_cache
-                current_token_index = min(idx.size(1) - 1, ds.context_length - 1)
-                if use_full_context:
-                    idx_next = self._prefill(idx, temperature)
-                else:
-                    last_token = idx[:, -1:]
-                    idx_next = self._decode(last_token, current_token_index, temperature)
-
-                idx = torch.cat((idx, idx_next), dim=1)
-        finally:
+        with torch.profiler.record_function("generate"):
+            self.set_cache_enabled(not disable_cache)
             self.reset_cache()
-            self.train(was_training)
+            was_training = self.training
+            self.eval()
+            try:
+                idx_next = self._prefill(idx, temperature)
+                idx = torch.cat([idx, idx_next], dim=1)
+                for i in range(max_new_tokens - 1):
+                    use_full_context = idx.size(1) > ds.context_length or disable_cache
+                    current_token_index = min(idx.size(1) - 1, ds.context_length - 1)
+                    if use_full_context:
+                        idx_next = self._prefill(idx, temperature)
+                    else:
+                        last_token = idx[:, -1:]
+                        idx_next = self._decode(last_token, current_token_index, temperature)
 
-        return idx 
+                    idx = torch.cat((idx, idx_next), dim=1)
+            finally:
+                self.reset_cache()
+                self.train(was_training)
+
+            return idx 
     
     def prompt(self, prompt_str: str, max_new_tokens=900, temperature=0, disable_cache=False):
         assert len(prompt_str) <= ds.context_length
@@ -272,6 +287,12 @@ class MiniGPT(nn.Module):
         result_batches = self.generate(idx, max_new_tokens, temperature, disable_cache=disable_cache)
         result = result_batches[0]
         return ds.decode(result.tolist(), ds.token_to_char_map)
+
+    def profiled_prompt(self, *args, **kwargs):
+        with torch.profiler.profile() as profile:
+            response = self.prompt(*args, **kwargs)
+
+        return profile, response
     
     def load(self):
         self.load_state_dict(torch.load('model.pt', map_location=device))
