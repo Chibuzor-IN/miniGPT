@@ -23,14 +23,14 @@ class KVCache:
 
     def update(self, key, value):
         if self.prefilled:
-            self.k = torch.cat([self.k, key], dim=1)
-            self.v = torch.cat([self.v, value], dim=1)
-            if self.k.size(1) >= ds.context_length:
+            self.k = torch.cat([self.k, key], dim=2)
+            self.v = torch.cat([self.v, value], dim=2)
+            if self.k.size(2) >= ds.context_length:
                 self.prefilled = False
                 self.k = None
                 self.v = None
         else:
-            is_context_window_full = key.size(1) >= ds.context_length
+            is_context_window_full = key.size(2) >= ds.context_length
             if is_context_window_full:
                 self.k = None
                 self.v = None
@@ -43,102 +43,92 @@ class KVCache:
     def get_cache(self):
         return {'k': self.k, 'v': self.v}
 
-class Head(nn.Module):
-    def __init__(self, head_size: int, n_embed: int):
+class MultiHeadAttention(nn.Module):
+    def __init__(self, num_heads: int, n_embed: int):
         super().__init__()
-
-        self.query = nn.Linear(n_embed, head_size, bias=False)
-        self.key = nn.Linear(n_embed, head_size, bias=False)
-        self.value = nn.Linear(n_embed, head_size, bias=False)
-
-        self.register_buffer('tril', torch.tril(torch.ones(ds.context_length, ds.context_length)))
-
+        self.cache_enabled = False
+        # The dims for this are 3*n_embed because we are collapsing num_heads into 1 vectorized
+        # rep. For each qkv in n_heads, we'd have a mapping from n_embed to n_embed//n_heads(head_size)
+        # And then concat all the results, meaning that q for example will be nn.Linear(n_embed, head_size)
+        # Because we do all together q will now be nn.Linear(n_embed, n_embed). We further vectorise by collapsing
+        # the q, k and v linear layers and so we have 3*n_embed
+        self.qkv = nn.Linear(n_embed, 3*n_embed, bias=False)
+        self.num_heads = num_heads
+        self.head_size = n_embed // num_heads
+        self.proj = nn.Linear(n_embed, n_embed)
         self.dropout = nn.Dropout(ds.dropout)
         self.kv_cache = KVCache()
-        self.cache_enabled = False
-
-    def set_cache_enabled(self, enabled: bool):
-        self.cache_enabled = enabled
+        self.register_buffer('tril', torch.tril(torch.ones(ds.context_length, ds.context_length)))
     
     def reset_cache(self):
         self.kv_cache.reset()
+    
+    def set_cache_enabled(self, enabled: bool):
+        self.cache_enabled = enabled
 
-    def forward(self, x: torch.Tensor):
-        with torch.profiler.record_function("head_forward"):
+    def attention_forward(self, x: torch.Tensor):
+        with torch.profiler.record_function("multi_head_forward"):
             B, T, C = x.shape
 
             keys: torch.Tensor
             scored_value: torch.Tensor
 
-            head_size = self.key.out_features
+            head_size = self.head_size
 
             cache_enabled = self.cache_enabled
             is_prefilled = self.kv_cache.prefilled if cache_enabled else False
             if is_prefilled:
                 new_x = x[:, -1:, :] # Take the last token in the context window as we've KV cached the previous ones
                 with torch.profiler.record_function("new_qkv_projection"):
-                    new_key: torch.Tensor = self.key(new_x) # (B, 1, C)
-                    new_query: torch.Tensor = self.query(new_x) # (B, 1, C)
-                    raw_value: torch.Tensor = self.value(new_x) # (B, 1, C)
+                    new_q, new_k, new_v = self.qkv(new_x).chunk(3, dim=-1) # (B, 1, C*3) and so each is (B, 1, C)
+                    new_q = new_q.reshape(B, 1, self.num_heads, self.head_size).transpose(1, 2) # (B, NH, 1, HS)
+                    new_k = new_k.reshape(B, 1, self.num_heads, self.head_size).transpose(1, 2) # (B, NH, 1, HS)
+                    new_v = new_v.reshape(B, 1, self.num_heads, self.head_size).transpose(1, 2) # (B, NH, 1, HS)
 
                 with torch.profiler.record_function("kv_cache_access"):
                     cached_keys = self.kv_cache.k
                     cached_values = self.kv_cache.v
-                    keys = torch.cat([cached_keys, new_key], dim=1)
-                    all_raw_values = torch.cat([cached_values, raw_value], dim=1) # (B, T, C)
+                    keys = torch.cat([cached_keys, new_k], dim=2) # (B, NH, T, HS)
+                    all_raw_values = torch.cat([cached_values, new_v], dim=2) # (B, NH, T, HS)
 
                 with torch.profiler.record_function("new_qkv_scoring"):
-                    scores = new_query @ keys.transpose(-2, -1) # (B, 1, C) @ (B, C, T) -> (B, 1, T)
+                    scores = new_q @ keys.transpose(-2, -1) # (B, NH, 1, HS) @ (B, NH, HS, T) -> (B, NH, 1, T)
                     scaled_scores: torch.Tensor = scores * (head_size**-0.5)
                     softmaxed_scores: torch.Tensor = self.dropout(F.softmax(scaled_scores, dim=-1))
 
-                    scored_value: torch.Tensor = softmaxed_scores @ all_raw_values # (B, 1, T) @ (B, T, C) -> (B, 1, C)
-
+                    scored_value: torch.Tensor = softmaxed_scores @ all_raw_values # (B, NH, 1, T) @ (B, NH, T, HS) -> (B, NH, 1, HS)
+                    scored_value = scored_value.transpose(1, 2).reshape(B, 1, C)
                 with torch.profiler.record_function("cache_update"):
-                    self.kv_cache.update(new_key, raw_value)
+                    self.kv_cache.update(new_k, new_v)
 
             else:
                 with torch.profiler.record_function("qkv_projection"):
-                    keys: torch.Tensor = self.key(x) # (B, T, C)
-                    queries: torch.Tensor = self.query(x) # (B, T, C)
-                    raw_value: torch.Tensor = self.value(x) # (B, T, C)
+                    q, k, v = self.qkv(x).chunk(3, dim=-1) # (B, T, C*3) and so each is (B, T, C)
+                    q = q.reshape(B, T, self.num_heads, self.head_size).transpose(1, 2) # (B, NH, T, HS)
+                    k = k.reshape(B, T, self.num_heads, self.head_size).transpose(1, 2) # (B, NH, T, HS)
+                    v = v.reshape(B, T, self.num_heads, self.head_size).transpose(1, 2) # (B, NH, T, HS)
 
                 with torch.profiler.record_function("scoring"):
-                    scores = queries @ keys.transpose(-2, -1) # (B, T, C) @ (B, C, T) -> (B, T, T)
+                    scores = q @ k.transpose(-2, -1) # (B, NH, T, HS) @ (B, NH, HS, T) -> (B, NH, T, T)
                     scaled_scores: torch.Tensor = scores * (head_size**-0.5)
                     
                     masked_scores = scaled_scores.masked_fill(self.tril[:T, :T] == 0, float('-inf'))
                     softmaxed_scores: torch.Tensor = self.dropout(F.softmax(masked_scores, dim=-1))
 
-                    scored_value: torch.Tensor = softmaxed_scores @ raw_value # (B, T, T) @ (B, T, C) -> (B, T, C)
-
+                    scored_value: torch.Tensor = softmaxed_scores @ v # (B, NH, T, T) @ (B, NH, T, HS) -> (B, NH, T, HS)
+                    scored_value = scored_value.transpose(1, 2).reshape(B, T, C)
                 if cache_enabled:
                     with torch.profiler.record_function("cache_prefill"):
-                        self.kv_cache.update(keys, raw_value)
+                        self.kv_cache.update(k, v)
 
             return scored_value
 
-class MultiHeadAttention(nn.Module):
-    def __init__(self, num_heads: int, head_size: int, n_embed: int):
-        super().__init__()
-        self.heads = nn.ModuleList([Head(head_size, n_embed) for _ in range(num_heads)])
-        self.proj = nn.Linear(n_embed, n_embed)
-        self.dropout = nn.Dropout(ds.dropout)
-
-    def reset_cache(self):
-        for head in self.heads:
-            head.reset_cache()
-
-    def set_cache_enabled(self, enabled: bool):
-        for head in self.heads:
-            head.set_cache_enabled(enabled)
-
-    def forward(self, x):
+    def forward(self, x: torch.Tensor):
         with torch.profiler.record_function("multi_head_attn"):
-            out = torch.cat([h(x) for h in self.heads], dim=-1)
+            out = self.attention_forward(x)
             out = self.proj(out)
             return self.dropout(out)
-    
+
 class FeedForward(nn.Module):
     def __init__(self, n_embed: int):
         super().__init__()
@@ -157,8 +147,7 @@ class Block(nn.Module):
     def __init__(self, block_id: int, n_embed, n_head):
         super().__init__()
         self.id = block_id
-        head_size = n_embed // n_head
-        self.sa = MultiHeadAttention(n_head, head_size, n_embed)
+        self.sa = MultiHeadAttention(n_head, n_embed)
         self.ffwd = FeedForward(n_embed)
         self.ln1 = nn.LayerNorm(n_embed)
         self.ln2 = nn.LayerNorm(n_embed)
