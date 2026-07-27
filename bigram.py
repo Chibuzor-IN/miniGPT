@@ -87,7 +87,7 @@ class Head(nn.Module):
                     keys = torch.cat([cached_keys, new_key], dim=1)
                     all_raw_values = torch.cat([cached_values, raw_value], dim=1) # (B, T, C)
 
-                with torch.profiler.record_function("new_qkv_projection"):
+                with torch.profiler.record_function("new_qkv_scoring"):
                     scores = new_query @ keys.transpose(-2, -1) # (B, 1, C) @ (B, C, T) -> (B, 1, T)
                     scaled_scores: torch.Tensor = scores * (head_size**-0.5)
                     softmaxed_scores: torch.Tensor = self.dropout(F.softmax(scaled_scores, dim=-1))
@@ -247,8 +247,7 @@ class MiniGPT(nn.Module):
             if temperature == 0:
                 idx_next = torch.argmax(logits, dim=-1).unsqueeze(-1)
             else:
-                probs = F.softmax(logits/temperature, dim=-1)
-                idx_next = torch.multinomial(probs, num_samples=1)
+                idx_next = torch.multinomial(F.softmax(logits/temperature, dim=-1), num_samples=1)
         
             return idx_next # scalar idx in vocab 
     
