@@ -99,14 +99,14 @@ def get_model_benchmarks(model: MiniGPT):
     
     for prompt_number, prompt in enumerate(prompts, start=1):
         results.append(benchmark.Timer(
-            stmt='model.prompt(prompt, disable_cache=True)',
+            stmt='model.prompt(prompt, max_new_tokens=10, disable_cache=True)',
             globals={'model': model, 'prompt': prompt},
             label="Full prompt",
             sub_label=prompt,
             description='uncached',
         ).blocked_autorange(min_run_time=1))
         results.append(benchmark.Timer(
-            stmt='model.prompt(prompt)',
+            stmt='model.prompt(prompt, max_new_tokens=10)',
             globals={'model': model, 'prompt': prompt},
             label="Full prompt",
             sub_label=prompt,
